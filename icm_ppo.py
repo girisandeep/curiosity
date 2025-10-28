@@ -607,7 +607,8 @@ def evaluate(args):
     else:
         obs_shape = (obs.shape[-1],)
 
-    n_actions = gym.make(args.env).single_action_space.n
+    # n_actions = gym.make(args.env).single_action_space.n
+    n_actions = env.action_space.n
 
     # Build encoders and models
     if args.cnn:
@@ -628,28 +629,29 @@ def evaluate(args):
 
     # Greedy rollout(s)
     episodes = args.eval_episodes
-    for ep in range(episodes):
-        obs, info = env.reset()
-        done = False
-        ep_reward = 0.0
-        while not done:
-            obs_t = torch.tensor(obs, dtype=torch.float32, device=device)
-            if args.cnn:
-                if obs_t.ndim == 3:
-                    obs_t = obs_t.permute(2, 0, 1)
-                obs_t = obs_t.unsqueeze(0) / 255.0
-            else:
-                obs_t = obs_t.unsqueeze(0)
-            with torch.no_grad():
-                phi = ac.get_phi(obs_t)
-                logits = ac.policy(phi)
-                action = torch.argmax(logits, dim=-1)
-            obs, reward, terminated, truncated, info = env.step(action.item())
-            done = bool(terminated or truncated)
-            ep_reward += float(reward)
-        print(f"[eval] episode {ep+1}/{episodes} reward={ep_reward:.1f}")
-    env.close()
-
+    try:
+        for ep in range(episodes):
+            obs, info = env.reset()
+            done = False
+            ep_reward = 0.0
+            while not done:
+                obs_t = torch.tensor(obs, dtype=torch.float32, device=device)
+                if args.cnn:
+                    if obs_t.ndim == 3:
+                        obs_t = obs_t.permute(2, 0, 1)
+                    obs_t = obs_t.unsqueeze(0) / 255.0
+                else:
+                    obs_t = obs_t.unsqueeze(0)
+                with torch.no_grad():
+                    phi = ac.get_phi(obs_t)
+                    logits = ac.policy(phi)
+                    action = torch.argmax(logits, dim=-1)
+                obs, reward, terminated, truncated, info = env.step(action.item())
+                done = bool(terminated or truncated)
+                ep_reward += float(reward)
+            print(f"[eval] episode {ep+1}/{episodes} reward={ep_reward:.1f}")
+    finally:
+        env.close()
 
 def train_or_evaluate(args):
     if args.eval_only:
