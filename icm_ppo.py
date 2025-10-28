@@ -28,8 +28,17 @@ import math
 import os
 from dataclasses import dataclass
 from typing import Tuple, Optional
+from datetime import datetime
 
 import gymnasium as gym
+# RecordVideo import that works across Gymnasium versions
+try:
+    from gymnasium.wrappers.record_video import RecordVideo
+except Exception:
+    try:
+        from gymnasium.wrappers import RecordVideo  # older re-export
+    except Exception:
+        RecordVideo = None  # will guard at runtime
 # --- Ensure ALE Atari namespace is registered (fix for some env setups) ---
 try:
     import ale_py  # type: ignore
@@ -366,6 +375,31 @@ def make_env(env_id: str, seed: int, idx: int, frame_stack: int, cnn: bool):
     return thunk
 
 
+def make_eval_env(env_id: str, seed: int, frame_stack: int, video_dir: str, name_prefix: str = "eval"):
+    """Create a single env for evaluation with video recording to mp4 in `video_dir`."""
+    # Ensure ALE namespace
+    try:
+        import ale_py  # type: ignore
+        if hasattr(gym, "register_envs"):
+            gym.register_envs(ale_py)
+    except Exception:
+        pass
+    env = gym.make(env_id, render_mode="rgb_array")
+    # Attach video recorder first so it captures RGB frames
+    if RecordVideo is None:
+        raise RuntimeError("RecordVideo wrapper not found. Install a recent gymnasium and imageio[ffmpeg].")
+    os.makedirs(video_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    env = RecordVideo(env, video_folder=video_dir, name_prefix=f"{name_prefix}-{stamp}", episode_trigger=lambda e: True)
+    # Apply same observation preprocessing as training for the policy
+    from gymnasium.wrappers import ResizeObservation, GrayscaleObservation
+    env = GrayscaleObservation(env)
+    env = ResizeObservation(env, (84, 84))
+    env = SimpleFrameStack(env, frame_stack)
+    env.reset(seed=seed)
+    return env
+
+
 # ---------------------------- Training Loop ---------------------------- #
 
 def train(args):
@@ -545,6 +579,86 @@ def train(args):
     venv.close()
 
 
+def evaluate(args):
+    """Load latest checkpoint and record eval episodes to mp4 in --video-dir."""
+    if not args.cpu and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    elif not args.cpu and torch.cuda.is_available():
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
+
+    latest_path = os.path.join(args.save_dir, "latest.pt")
+    if not os.path.exists(latest_path):
+        raise FileNotFoundError(f"No checkpoint found at {latest_path}. Train first to create it.")
+
+    # Build eval env with video
+    env = make_eval_env(args.env, args.seed, args.frame_stack, args.video_dir, name_prefix="eval")
+    obs, info = env.reset()
+
+    # Build models matching training shapes
+    if args.cnn:
+        if obs.ndim == 2:
+            obs_shape = (1, obs.shape[0], obs.shape[1])
+        elif obs.ndim == 3:
+            obs_shape = (obs.shape[2], obs.shape[0], obs.shape[1])
+        else:
+            raise ValueError(f"Unexpected obs shape at eval: {obs.shape}")
+    else:
+        obs_shape = (obs.shape[-1],)
+
+    n_actions = gym.make(args.env).single_action_space.n
+
+    # Build encoders and models
+    if args.cnn:
+        encoder = CNNEncoder(in_channels=obs_shape[0], feat_dim=args.feat_dim)
+        policy_encoder = encoder
+    else:
+        encoder = MLPEncoder(in_dim=obs_shape[0], feat_dim=args.feat_dim)
+        policy_encoder = encoder
+    icm = ICM(encoder, feat_dim=args.feat_dim, n_actions=n_actions, beta=args.beta).to(device)
+    ac = ActorCritic(policy_encoder, feat_dim=args.feat_dim, n_actions=n_actions, mlp_policy=not args.cnn, obs_dim=None).to(device)
+
+    icm_opt = torch.optim.Adam(list(icm.parameters()), lr=args.icm_lr)
+    ppo_opt = torch.optim.Adam([p for n, p in ac.named_parameters() if 'encoder' not in n], lr=args.ppo_lr)
+
+    # Load weights
+    step = load_checkpoint(latest_path, ac, icm, ppo_opt, icm_opt, map_location=str(device))
+    print(f"Loaded checkpoint {latest_path} @ step={step} for evaluation")
+
+    # Greedy rollout(s)
+    episodes = args.eval_episodes
+    for ep in range(episodes):
+        obs, info = env.reset()
+        done = False
+        ep_reward = 0.0
+        while not done:
+            obs_t = torch.tensor(obs, dtype=torch.float32, device=device)
+            if args.cnn:
+                if obs_t.ndim == 3:
+                    obs_t = obs_t.permute(2, 0, 1)
+                obs_t = obs_t.unsqueeze(0) / 255.0
+            else:
+                obs_t = obs_t.unsqueeze(0)
+            with torch.no_grad():
+                phi = ac.get_phi(obs_t)
+                logits = ac.policy(phi)
+                action = torch.argmax(logits, dim=-1)
+            obs, reward, terminated, truncated, info = env.step(action.item())
+            done = bool(terminated or truncated)
+            ep_reward += float(reward)
+        print(f"[eval] episode {ep+1}/{episodes} reward={ep_reward:.1f}")
+    env.close()
+
+
+def train_or_evaluate(args):
+    if args.eval_only:
+        evaluate(args)
+    else:
+        train(args)
+
+
+
 # ---------------------------- Main ---------------------------- #
 
 if __name__ == "__main__":
@@ -582,9 +696,13 @@ if __name__ == "__main__":
     # Saving
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--save-interval", type=int, default=200_000, help="Autosave every N env steps (0 to disable)")
+    # Eval / video
+    p.add_argument("--eval-only", action="store_true", help="Run evaluation only (no training)")
+    p.add_argument("--eval-episodes", type=int, default=1)
+    p.add_argument("--video-dir", type=str, default="runs")
 
     args = p.parse_args()
     if not (args.cnn ^ args.mlp):
         # default to MLP if obs is low-dim
         args.mlp = True
-    train(args)
+    train_or_evaluate(args)
