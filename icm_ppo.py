@@ -371,8 +371,14 @@ def make_env(env_id: str, seed: int, idx: int, frame_stack: int, cnn: bool):
 def train(args):
     print(f'args.save_interval: {args.save_interval}')
     print(f'args.num_envs: {args.num_envs}')
-    
-    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+
+    # Prefer Apple Silicon GPU (MPS) if available, then CUDA, else CPU
+    if not args.cpu and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    elif not args.cpu and torch.cuda.is_available():
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
     print(f"Using device: {device}")
 
     # Vectorized envs
@@ -576,6 +582,7 @@ if __name__ == "__main__":
     # Saving
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--save-interval", type=int, default=200_000, help="Autosave every N env steps (0 to disable)")
+
     args = p.parse_args()
     if not (args.cnn ^ args.mlp):
         # default to MLP if obs is low-dim
