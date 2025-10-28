@@ -48,7 +48,7 @@ from torch.distributions.categorical import Categorical
 from collections import deque
 class SimpleFrameStack(gym.ObservationWrapper):
     """Stacks the last `num_stack` frames.
-    For image obs (H,W,C) → (H,W,C*num_stack); for vector obs (F,) → (F*num_stack,).
+    Handles 2D grayscale by adding a channel dim, so images are (H,W,C).
     """
     def __init__(self, env, num_stack: int):
         super().__init__(env)
@@ -56,32 +56,45 @@ class SimpleFrameStack(gym.ObservationWrapper):
         self.frames = deque(maxlen=num_stack)
         old = self.observation_space
         shape = old.shape
-        if len(shape) == 3:
+        from gymnasium.spaces import Box
+        if len(shape) == 3:           # (H, W, C)
             H, W, C = shape
             new_shape = (H, W, C * num_stack)
-        elif len(shape) == 1:
+            low = np.repeat(old.low, num_stack, axis=-1) if isinstance(old, Box) else 0
+            high = np.repeat(old.high, num_stack, axis=-1) if isinstance(old, Box) else 255
+            dtype = old.dtype if isinstance(old, Box) else np.uint8
+            self.observation_space = Box(low=0, high=255, shape=new_shape, dtype=dtype)
+        elif len(shape) == 2:         # (H, W) → add channel dim 1
+            H, W = shape
+            new_shape = (H, W, 1 * num_stack)
+            self.observation_space = Box(low=0, high=255, shape=new_shape, dtype=np.uint8)
+        elif len(shape) == 1:         # vector features
             new_shape = (shape[0] * num_stack,)
+            self.observation_space = Box(low=-np.inf, high=np.inf, shape=new_shape, dtype=old.dtype)
         else:
-            new_shape = shape
-        from gymnasium.spaces import Box
-        self.observation_space = Box(low=0, high=255, shape=new_shape, dtype=old.dtype)
+            self.observation_space = old
+
+    def _ensure_3d(self, obs):
+        if obs.ndim == 2:
+            return obs[..., None]  # (H,W,1)
+        return obs
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
+        obs = self._ensure_3d(obs)
         for _ in range(self.num_stack):
             self.frames.append(obs)
         return self._get_obs(), info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
+        obs = self._ensure_3d(obs)
         self.frames.append(obs)
         return self._get_obs(), reward, terminated, truncated, info
 
     def _get_obs(self):
         import numpy as np
-        if len(self.frames[0].shape) == 3:
-            return np.concatenate(list(self.frames), axis=-1)
-        return np.concatenate(list(self.frames), axis=0)
+        return np.concatenate(list(self.frames), axis=-1)
 
 # ---------------------------- Utilities ---------------------------- #
 
@@ -334,11 +347,16 @@ def train(args):
 
     # Observation shaping
     if args.cnn:
-        # Expect obs shape (N, H, W) or (N, C, H, W) if FrameStack
+        # Vector Atari obs typically (N, H, W) after grayscale or (N, H, W, C) after stacking
         if obs.ndim == 3:
+            # (N, H, W) → treat as single-channel
             obs_shape = (1, obs.shape[1], obs.shape[2])
         elif obs.ndim == 4:
-            obs_shape = (obs.shape[1], obs.shape[2], obs.shape[3])  # (C,H,W)
+            # If last axis looks like channels, map to (C,H,W); else assume already (N,C,H,W)
+            if obs.shape[-1] in (1, 3, args.frame_stack):
+                obs_shape = (obs.shape[-1], obs.shape[1], obs.shape[2])
+            else:
+                obs_shape = (obs.shape[1], obs.shape[2], obs.shape[3])
         else:
             raise ValueError(f"Unexpected obs shape: {obs.shape}")
     else:
