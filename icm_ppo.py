@@ -43,7 +43,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions.categorical import Categorical
+
 # ---------------------------- Checkpoint utils ---------------------------- #
+
 def save_checkpoint(path: str, ac: nn.Module, icm: nn.Module,
                     ppo_opt: torch.optim.Optimizer, icm_opt: torch.optim.Optimizer,
                     step: int, args):
@@ -57,23 +59,23 @@ def save_checkpoint(path: str, ac: nn.Module, icm: nn.Module,
         "args": vars(args),
     }
     torch.save(payload, path)
-    # Update latest pointer
+    # maintain a moving pointer
     latest = os.path.join(os.path.dirname(path), "latest.pt")
     torch.save(payload, latest)
+
 
 def load_checkpoint(path: str, ac: nn.Module, icm: nn.Module,
                     ppo_opt: torch.optim.Optimizer, icm_opt: torch.optim.Optimizer,
                     map_location: str = "cpu") -> int:
     ckpt = torch.load(path, map_location=map_location)
-    ac.load_state_dict(ckpt["ac_state"])
-    icm.load_state_dict(ckpt["icm_state"])
+    ac.load_state_dict(ckpt["ac_state"]) 
+    icm.load_state_dict(ckpt["icm_state"]) 
     try:
-        ppo_opt.load_state_dict(ckpt["ppo_opt_state"])
-        icm_opt.load_state_dict(ckpt["icm_opt_state"])
+        ppo_opt.load_state_dict(ckpt["ppo_opt_state"]) 
+        icm_opt.load_state_dict(ckpt["icm_opt_state"]) 
     except Exception:
         pass
     return int(ckpt.get("step", 0))
-
 
 # ---- Minimal, version-proof frame stack wrapper ----
 from collections import deque
@@ -367,6 +369,9 @@ def make_env(env_id: str, seed: int, idx: int, frame_stack: int, cnn: bool):
 # ---------------------------- Training Loop ---------------------------- #
 
 def train(args):
+    print(f'args.save_interval: {args.save_interval}')
+    print(f'args.num_envs: {args.num_envs}')
+    
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     print(f"Using device: {device}")
 
@@ -410,16 +415,16 @@ def train(args):
     icm_opt = torch.optim.Adam(list(icm.parameters()), lr=args.icm_lr)
     ppo_opt = torch.optim.Adam([p for n, p in ac.named_parameters() if 'encoder' not in n], lr=args.ppo_lr)
 
-    # Resume if requested
+    # ---- Auto-resume from latest checkpoint if present ----
     start_step = 0
     latest_path = os.path.join(args.save_dir, "latest.pt")
-    if args.resume and os.path.exists(latest_path):
+    if os.path.exists(latest_path):
         try:
             start_step = load_checkpoint(latest_path, ac, icm, ppo_opt, icm_opt, map_location=str(device))
             print(f"Resumed from {latest_path} @ step={start_step}")
         except Exception as e:
             print(f"[warn] Failed to resume from {latest_path}: {e}")
-    
+
     # Rollout buffer
     rb = RolloutBuffer(RolloutConfig(args.n_steps, args.num_envs, args.gamma, args.gae_lambda), obs_shape, device)
 
@@ -427,7 +432,6 @@ def train(args):
     global_step = 0
     if 'start_step' in locals() and start_step > 0:
         global_step = start_step
-        
     obs_t = torch.tensor(obs, dtype=torch.float32, device=device)
     if args.cnn:
         if obs_t.ndim == 3:
@@ -519,20 +523,21 @@ def train(args):
                 avg_ext = rb.rewards.mean().item()
                 avg_int = rb.int_rewards.mean().item()
             print(f"steps={global_step} icm_loss={icm_loss.item():.4f} inv={inv_loss.item():.4f} fwd={fwd_loss.item():.4f} avg_ext={avg_ext:.3f} avg_int={avg_int:.3f}")
-            # periodic checkpoint
-            if args.save_interval and (global_step // args.num_envs) and (global_step % args.save_interval == 0):
-                ckpt_path = os.path.join(args.save_dir, f"step_{global_step}.pt")
-                save_checkpoint(ckpt_path, ac, icm, ppo_opt, icm_opt, global_step, args)
-                print(f"[ckpt] saved {ckpt_path}")
-            
+        # periodic checkpoint
+        if args.save_interval and (global_step // args.num_envs) and (global_step % args.save_interval == 0):
+            ckpt_path = os.path.join(args.save_dir, f"step_{global_step}.pt")
+            print(f"Saving to {ckpt_path}")
+            save_checkpoint(ckpt_path, ac, icm, ppo_opt, icm_opt, global_step, args)
+            print(f"[ckpt] saved {ckpt_path}")
         rb.next_idx = 0  # reset buffer pointer
 
     # Final checkpoint
     final_path = os.path.join(args.save_dir, f"final_step_{global_step}.pt")
     save_checkpoint(final_path, ac, icm, ppo_opt, icm_opt, global_step, args)
     print(f"Saved final checkpoint to {final_path}")
-    
+
     venv.close()
+
 
 # ---------------------------- Main ---------------------------- #
 
@@ -568,10 +573,9 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--log-interval", type=int, default=20)
+    # Saving
     p.add_argument("--save-dir", type=str, default="checkpoints")
-    p.add_argument("--save-interval", type=int, default=200_000, help="Save every N env steps")
-    p.add_argument("--resume", action="store_true", help="Resume from latest checkpoint in --save-dir")
-
+    p.add_argument("--save-interval", type=int, default=200_000, help="Autosave every N env steps (0 to disable)")
     args = p.parse_args()
     if not (args.cnn ^ args.mlp):
         # default to MLP if obs is low-dim
