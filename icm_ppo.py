@@ -11,7 +11,8 @@ It implements:
   • PPO actor-critic that optimizes r_t = r_e,t * ext_coef + r_i,t * int_coef
 
 Usage examples (install deps first):
-  pip install torch gymnasium[atari,accept-rom-license] opencv-python numpy
+  pip install torch gymnasium[atari] autorom opencv-python numpy
+  AutoROM --accept-license  # downloads Atari ROMs into ale-py
 
 CartPole (demonstration of API; intrinsic reward only):
   python icm_ppo.py --env CartPole-v1 --total-steps 200000 --int-coef 1.0 --ext-coef 0.0 --mlp
@@ -29,11 +30,58 @@ from dataclasses import dataclass
 from typing import Tuple, Optional
 
 import gymnasium as gym
+# --- Ensure ALE Atari namespace is registered (fix for some env setups) ---
+try:
+    import ale_py  # type: ignore
+    if hasattr(gym, "register_envs"):
+        gym.register_envs(ale_py)  # explicitly register ALE/* envs if not auto-registered
+except Exception:
+    pass
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions.categorical import Categorical
+
+# ---- Minimal, version-proof frame stack wrapper ----
+from collections import deque
+class SimpleFrameStack(gym.ObservationWrapper):
+    """Stacks the last `num_stack` frames.
+    For image obs (H,W,C) → (H,W,C*num_stack); for vector obs (F,) → (F*num_stack,).
+    """
+    def __init__(self, env, num_stack: int):
+        super().__init__(env)
+        self.num_stack = num_stack
+        self.frames = deque(maxlen=num_stack)
+        old = self.observation_space
+        shape = old.shape
+        if len(shape) == 3:
+            H, W, C = shape
+            new_shape = (H, W, C * num_stack)
+        elif len(shape) == 1:
+            new_shape = (shape[0] * num_stack,)
+        else:
+            new_shape = shape
+        from gymnasium.spaces import Box
+        self.observation_space = Box(low=0, high=255, shape=new_shape, dtype=old.dtype)
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        for _ in range(self.num_stack):
+            self.frames.append(obs)
+        return self._get_obs(), info
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        self.frames.append(obs)
+        return self._get_obs(), reward, terminated, truncated, info
+
+    def _get_obs(self):
+        import numpy as np
+        if len(self.frames[0].shape) == 3:
+            return np.concatenate(list(self.frames), axis=-1)
+        return np.concatenate(list(self.frames), axis=0)
 
 # ---------------------------- Utilities ---------------------------- #
 
@@ -253,14 +301,21 @@ class RolloutBuffer:
 
 def make_env(env_id: str, seed: int, idx: int, frame_stack: int, cnn: bool):
     def thunk():
+        # Ensure ALE namespace is registered in the *subprocess* too
+        try:
+            import ale_py  # type: ignore
+            if hasattr(gym, "register_envs"):
+                gym.register_envs(ale_py)
+        except Exception:
+            pass
         env = gym.make(env_id)
         env.reset(seed=seed + idx)
         if cnn:
             # Minimal pixel processing: resize to 84x84 grayscale, scale [0,1]
-            from gymnasium.wrappers import ResizeObservation, GrayScaleObservation, FrameStack
-            env = GrayScaleObservation(env)
-            env = ResizeObservation(env, 84)
-            env = FrameStack(env, frame_stack)
+            from gymnasium.wrappers import ResizeObservation, GrayscaleObservation
+            env = GrayscaleObservation(env)
+            env = ResizeObservation(env, (84, 84))
+            env = SimpleFrameStack(env, frame_stack)
         return env
     return thunk
 
@@ -316,7 +371,9 @@ def train(args):
         if obs_t.ndim == 3:
             obs_t = obs_t.unsqueeze(1)  # (N,1,H,W)
         obs_t = obs_t / 255.0 if obs_t.max() > 1.0 else obs_t
-        obs_t = obs_t.permute(0, 3, 1, 2) if obs_t.ndim == 4 and obs_t.shape[-1] in (1,3) else obs_t
+        # Vector Atari obs typically come as (N, H, W, C=frame_stack)
+        if obs_t.ndim == 4 and obs_t.shape[-1] in (1, 3, args.frame_stack):
+            obs_t = obs_t.permute(0, 3, 1, 2)
 
     while global_step < args.total_steps:
         # Collect rollout
@@ -335,7 +392,8 @@ def train(args):
                     if next_obs_t.ndim == 3:
                         next_obs_t = next_obs_t.unsqueeze(1)
                     next_obs_t = next_obs_t / 255.0 if next_obs_t.max() > 1.0 else next_obs_t
-                    next_obs_t = next_obs_t.permute(0, 3, 1, 2) if next_obs_t.ndim == 4 and next_obs_t.shape[-1] in (1,3) else next_obs_t
+                    if next_obs_t.ndim == 4 and next_obs_t.shape[-1] in (1, 3, args.frame_stack):
+                        next_obs_t = next_obs_t.permute(0, 3, 1, 2)
 
             # ICM forward pass (no grad for rollout storage)
             with torch.no_grad():
@@ -444,4 +502,3 @@ if __name__ == "__main__":
         # default to MLP if obs is low-dim
         args.mlp = True
     train(args)
-
