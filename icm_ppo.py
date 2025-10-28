@@ -86,6 +86,32 @@ def load_checkpoint(path: str, ac: nn.Module, icm: nn.Module,
         pass
     return int(ckpt.get("step", 0))
 
+class RunningMeanStd:
+    def __init__(self, eps=1e-4, shape=()):
+        import numpy as np
+        self.mean = np.zeros(shape, dtype=np.float64)
+        self.var = np.ones(shape, dtype=np.float64)
+        self.count = eps
+
+    def update(self, x):
+        import numpy as np
+        x = np.asarray(x, dtype=np.float64)
+        batch_mean = x.mean(axis=0)
+        batch_var = x.var(axis=0)
+        batch_count = x.shape[0]
+        self._update_from_moments(batch_mean, batch_var, batch_count)
+
+    def _update_from_moments(self, batch_mean, batch_var, batch_count):
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        M2 = m_a + m_b + delta**2 * self.count * batch_count / tot_count
+        new_var = M2 / tot_count
+        self.mean, self.var, self.count = new_mean, new_var, tot_count
+
+
 # ---- Minimal, version-proof frame stack wrapper ----
 from collections import deque
 class SimpleFrameStack(gym.ObservationWrapper):
@@ -467,7 +493,7 @@ def train(args):
 
     # Rollout buffer
     rb = RolloutBuffer(RolloutConfig(args.n_steps, args.num_envs, args.gamma, args.gae_lambda), obs_shape, device)
-
+    int_rms = RunningMeanStd(shape=())
     # Main loop
     global_step = 0
     if 'start_step' in locals() and start_step > 0:
@@ -505,6 +531,10 @@ def train(args):
             with torch.no_grad():
                 a_t = action
                 _, _, _, int_rew = icm.losses_and_intrinsic(obs_t, next_obs_t, a_t, eta=args.eta)
+                int_rew_np = int_rew.detach().cpu().numpy()
+                int_rms.update(int_rew_np)
+                norm_int = (int_rew_np - int_rms.mean) / (np.sqrt(int_rms.var) + 1e-8)
+                norm_int_t = torch.tensor(norm_int, device=device, dtype=torch.float32)
 
             # store
             rb.add(
@@ -514,7 +544,7 @@ def train(args):
                 reward=torch.tensor(ext_reward, dtype=torch.float32, device=device),
                 done=done_t,
                 value=value,
-                int_reward=int_rew,
+                int_reward=norm_int_t,
             )
 
             obs_t = next_obs_t
