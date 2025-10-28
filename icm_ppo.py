@@ -86,30 +86,26 @@ def load_checkpoint(path: str, ac: nn.Module, icm: nn.Module,
         pass
     return int(ckpt.get("step", 0))
 
-class RunningMeanStd:
-    def __init__(self, eps=1e-4, shape=()):
+class RunningStd:
+    def __init__(self, eps=1e-4):
         import numpy as np
-        self.mean = np.zeros(shape, dtype=np.float64)
-        self.var = np.ones(shape, dtype=np.float64)
+        self.var = np.array(1.0, dtype=np.float64)
         self.count = eps
 
     def update(self, x):
         import numpy as np
         x = np.asarray(x, dtype=np.float64)
-        batch_mean = x.mean(axis=0)
-        batch_var = x.var(axis=0)
-        batch_count = x.shape[0]
-        self._update_from_moments(batch_mean, batch_var, batch_count)
-
-    def _update_from_moments(self, batch_mean, batch_var, batch_count):
-        delta = batch_mean - self.mean
+        batch_var = x.var()
+        batch_count = x.size
+        # merge variances
         tot_count = self.count + batch_count
-        new_mean = self.mean + delta * batch_count / tot_count
-        m_a = self.var * self.count
-        m_b = batch_var * batch_count
-        M2 = m_a + m_b + delta**2 * self.count * batch_count / tot_count
-        new_var = M2 / tot_count
-        self.mean, self.var, self.count = new_mean, new_var, tot_count
+        self.var = (self.var * self.count + batch_var * batch_count) / tot_count
+        self.count = tot_count
+
+    @property
+    def std(self):
+        import numpy as np
+        return float(np.sqrt(self.var + 1e-8))
 
 
 # ---- Minimal, version-proof frame stack wrapper ----
@@ -418,9 +414,12 @@ def make_eval_env(env_id: str, seed: int, frame_stack: int, video_dir: str, name
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     env = RecordVideo(env, video_folder=video_dir, name_prefix=f"{name_prefix}-{stamp}", episode_trigger=lambda e: True)
     # Apply same observation preprocessing as training for the policy
-    from gymnasium.wrappers import ResizeObservation, GrayscaleObservation
-    env = GrayscaleObservation(env)
-    env = ResizeObservation(env, (84, 84))
+    # from gymnasium.wrappers import ResizeObservation, GrayscaleObservation
+    # env = GrayscaleObservation(env)
+    # env = ResizeObservation(env, (84, 84))
+    from gymnasium.wrappers import AtariPreprocessing
+    env = AtariPreprocessing(env, grayscale_obs=True, scale_obs=False, frame_skip=4, terminal_on_life_loss=False)
+    
     env = SimpleFrameStack(env, frame_stack)
     env.reset(seed=seed)
     return env
@@ -493,7 +492,7 @@ def train(args):
 
     # Rollout buffer
     rb = RolloutBuffer(RolloutConfig(args.n_steps, args.num_envs, args.gamma, args.gae_lambda), obs_shape, device)
-    int_rms = RunningMeanStd(shape=())
+    int_rstd = RunningStd()
     # Main loop
     global_step = 0
     if 'start_step' in locals() and start_step > 0:
@@ -531,9 +530,10 @@ def train(args):
             with torch.no_grad():
                 a_t = action
                 _, _, _, int_rew = icm.losses_and_intrinsic(obs_t, next_obs_t, a_t, eta=args.eta)
+                # Update the internal reward with std
                 int_rew_np = int_rew.detach().cpu().numpy()
-                int_rms.update(int_rew_np)
-                norm_int = (int_rew_np - int_rms.mean) / (np.sqrt(int_rms.var) + 1e-8)
+                int_rstd.update(int_rew_np)
+                norm_int = int_rew_np / max(int_rstd.std, 1e-8)   # std-only, no mean-centering
                 norm_int_t = torch.tensor(norm_int, device=device, dtype=torch.float32)
 
             # store
@@ -592,7 +592,13 @@ def train(args):
             with torch.no_grad():
                 avg_ext = rb.rewards.mean().item()
                 avg_int = rb.int_rewards.mean().item()
-            print(f"steps={global_step} icm_loss={icm_loss.item():.4f} inv={inv_loss.item():.4f} fwd={fwd_loss.item():.4f} avg_ext={avg_ext:.3f} avg_int={avg_int:.3f}")
+                sample = rb.obs[:8, :8].reshape(-1, *rb.obs.shape[2:]).to(device)
+                sample_next = torch.roll(rb.obs, shifts=-1, dims=0)[:8, :8].reshape(-1, *rb.obs.shape[2:]).to(device)
+                sample_act = rb.actions[:8, :8].reshape(-1).to(device)
+                _, _, fwd_loss_dbg, _ = icm.losses_and_intrinsic(sample, sample_next, sample_act, eta=1.0)
+            # print(f"steps={global_step} icm_loss={icm_loss.item():.4f} inv={inv_loss.item():.4f} fwd={fwd_loss.item():.4f} avg_ext={avg_ext:.3f} avg_int={avg_int:.3f}")
+            print(f"steps={global_step} icm_loss={icm_loss.item():.4f} inv={inv_loss.item():.4f} fwd={fwd_loss.item():.4f} avg_ext={avg_ext:.3f} avg_int={avg_int:.3f} raw_fwd_dbg={float(fwd_loss_dbg):.4f}")
+
         # periodic checkpoint
         if args.save_interval and (global_step // args.num_envs) and (global_step % args.save_interval == 0):
             ckpt_path = os.path.join(args.save_dir, f"step_{global_step}.pt")
