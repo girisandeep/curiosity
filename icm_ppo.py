@@ -406,24 +406,36 @@ def make_eval_env(env_id: str, seed: int, frame_stack: int, video_dir: str, name
             gym.register_envs(ale_py)
     except Exception:
         pass
-    env = gym.make(env_id, render_mode="rgb_array")
-    # Attach video recorder first so it captures RGB frames
+
+    # Force no skip in base env → only AtariPreprocessing will skip
+    env = gym.make(env_id, render_mode="rgb_array", frameskip=1)
+
+    # RecordVideo (make sure MoviePy/ImageIO are installed)
     if RecordVideo is None:
-        raise RuntimeError("RecordVideo wrapper not found. Install a recent gymnasium and imageio[ffmpeg].")
+        raise RuntimeError("RecordVideo wrapper not found. Install gymnasium[other] or `pip install moviepy imageio imageio-ffmpeg`.")
     os.makedirs(video_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    env = RecordVideo(env, video_folder=video_dir, name_prefix=f"{name_prefix}-{stamp}", episode_trigger=lambda e: True)
-    # Apply same observation preprocessing as training for the policy
-    # from gymnasium.wrappers import ResizeObservation, GrayscaleObservation
-    # env = GrayscaleObservation(env)
-    # env = ResizeObservation(env, (84, 84))
+    env = RecordVideo(
+        env,
+        video_folder=video_dir,
+        name_prefix=f"{name_prefix}-{stamp}",
+        episode_trigger=lambda e: True,  # record every episode
+    )
+
+    # Paper-ish preprocessing: grayscale + downsample + frame-skip=4
     from gymnasium.wrappers import AtariPreprocessing
-    env = AtariPreprocessing(env, grayscale_obs=True, scale_obs=False, frame_skip=4, terminal_on_life_loss=False)
-    
+    env = AtariPreprocessing(
+        env,
+        grayscale_obs=True,
+        scale_obs=False,
+        frame_skip=4,                 # skip handled here
+        terminal_on_life_loss=False,
+    )
+
+    # Stack frames for the policy input
     env = SimpleFrameStack(env, frame_stack)
     env.reset(seed=seed)
     return env
-
 
 # ---------------------------- Training Loop ---------------------------- #
 
