@@ -29,8 +29,10 @@ import os
 from dataclasses import dataclass
 from typing import Tuple, Optional
 from datetime import datetime
+import numpy as np
 
 import gymnasium as gym
+from gymnasium.wrappers import TimeLimit
 # RecordVideo import that works across Gymnasium versions
 try:
     from gymnasium.wrappers.record_video import RecordVideo
@@ -77,14 +79,21 @@ def load_checkpoint(path: str, ac: nn.Module, icm: nn.Module,
                     ppo_opt: torch.optim.Optimizer, icm_opt: torch.optim.Optimizer,
                     map_location: str = "cpu") -> int:
     ckpt = torch.load(path, map_location=map_location)
-    ac.load_state_dict(ckpt["ac_state"]) 
-    icm.load_state_dict(ckpt["icm_state"]) 
+    ac.load_state_dict(ckpt["ac_state"])
+    icm.load_state_dict(ckpt["icm_state"])
     try:
         ppo_opt.load_state_dict(ckpt["ppo_opt_state"]) 
         icm_opt.load_state_dict(ckpt["icm_opt_state"]) 
     except Exception:
         pass
     return int(ckpt.get("step", 0))
+
+# Nudge exploration briefly (entropy + η schedules)
+def linear_schedule(start, end, t, T):
+    # t in [0, T]
+    alpha = max(0.0, min(1.0, 1 - t / float(T)))
+    return end + (start - end) * alpha
+
 
 class RunningStd:
     def __init__(self, eps=1e-4):
@@ -93,7 +102,7 @@ class RunningStd:
         self.count = eps
 
     def update(self, x):
-        import numpy as np
+        
         x = np.asarray(x, dtype=np.float64)
         batch_var = x.var()
         batch_count = x.size
@@ -403,9 +412,10 @@ def make_env(env_id: str, seed: int, idx: int, frame_stack: int, cnn: bool):
                 grayscale_obs=True,
                 scale_obs=False,
                 frame_skip=4,               # skip handled here
-                terminal_on_life_loss=False
+                terminal_on_life_loss=True,
             )
             env = SimpleFrameStack(env, frame_stack)
+            env = TimeLimit(env, max_episode_steps=4500)  # ~5 mins at 60Hz with skip=4
         return env
     return thunk
 
@@ -446,6 +456,7 @@ def make_eval_env(env_id: str, seed: int, frame_stack: int, video_dir: str, name
     )
     env = SimpleFrameStack(env, frame_stack)
     env.reset(seed=seed)
+    env = TimeLimit(env, max_episode_steps=4500)  # ~5 mins at 60Hz with skip=4
     return env
 
 
@@ -558,8 +569,8 @@ def train(args):
                 int_rew_np = int_rew.detach().cpu().numpy()
                 int_rstd.update(int_rew_np)
                 norm_int = int_rew_np / max(int_rstd.std, 1e-8)   # std-only, no mean-centering
+                norm_int = np.clip(norm_int, 0.0, 10.0)        # Make curiosity signal steady (clip after std-only norm)
                 norm_int_t = torch.tensor(norm_int, device=device, dtype=torch.float32)
-
             # store
             rb.add(
                 obs=obs_t,
@@ -589,6 +600,10 @@ def train(args):
         b_values = rb.values.view(T * N)
         b_next_obs = torch.roll(rb.obs, shifts=-1, dims=0).view(T * N, *obs_shape)
 
+        T = args.total_steps
+        cur_entropy = linear_schedule(0.02, 0.005, global_step, T)   # start high, end lower
+        cur_eta     = linear_schedule(0.10, 0.05,  global_step, T)   # keep curiosity visible
+
         # Train ICM
         icm_opt.zero_grad()
         icm_loss, inv_loss, fwd_loss, _ = icm.losses_and_intrinsic(b_obs, b_next_obs, b_actions, eta=args.eta)
@@ -603,7 +618,8 @@ def train(args):
             ratio = (new_logprob - b_logprobs).exp()
             surr1 = ratio * b_adv
             surr2 = torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef) * b_adv
-            policy_loss = -torch.min(surr1, surr2).mean() - args.entropy_coef * entropy.mean()
+            # policy_loss = -torch.min(surr1, surr2).mean() - args.entropy_coef * entropy.mean()
+            policy_loss = -torch.min(surr1, surr2).mean() - cur_entropy * entropy.mean()
             value_loss = 0.5 * F.mse_loss(new_value, b_returns)
 
             ppo_opt.zero_grad()
