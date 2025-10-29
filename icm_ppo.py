@@ -378,27 +378,39 @@ class RolloutBuffer:
 
 def make_env(env_id: str, seed: int, idx: int, frame_stack: int, cnn: bool):
     def thunk():
-        # Ensure ALE namespace is registered in the *subprocess* too
+        # Ensure ALE namespace in subprocess
         try:
             import ale_py  # type: ignore
             if hasattr(gym, "register_envs"):
                 gym.register_envs(ale_py)
         except Exception:
             pass
-        env = gym.make(env_id)
+
+        # Use minimal action set, disable sticky actions, and disable base frameskip
+        env = gym.make(
+            env_id,
+            frameskip=1,
+            full_action_space=False,
+            repeat_action_probability=0.0,
+        )
         env.reset(seed=seed + idx)
+
         if cnn:
-            # Minimal pixel processing: resize to 84x84 grayscale, scale [0,1]
-            from gymnasium.wrappers import ResizeObservation, GrayscaleObservation
-            env = GrayscaleObservation(env)
-            env = ResizeObservation(env, (84, 84))
+            # Canonical Atari preproc (handles grayscale + downsample + frame-skip=4)
+            from gymnasium.wrappers import AtariPreprocessing
+            env = AtariPreprocessing(
+                env,
+                grayscale_obs=True,
+                scale_obs=False,
+                frame_skip=4,               # skip handled here
+                terminal_on_life_loss=False
+            )
             env = SimpleFrameStack(env, frame_stack)
         return env
     return thunk
 
 
 def make_eval_env(env_id: str, seed: int, frame_stack: int, video_dir: str, name_prefix: str = "eval"):
-    """Create a single env for evaluation with video recording to mp4 in `video_dir`."""
     # Ensure ALE namespace
     try:
         import ale_py  # type: ignore
@@ -407,35 +419,35 @@ def make_eval_env(env_id: str, seed: int, frame_stack: int, video_dir: str, name
     except Exception:
         pass
 
-    # Force no skip in base env → only AtariPreprocessing will skip
-    env = gym.make(env_id, render_mode="rgb_array", frameskip=1)
+    # Disable base frameskip; use minimal action set; disable sticky actions
+    env = gym.make(
+        env_id,
+        render_mode="rgb_array",
+        frameskip=1,
+        full_action_space=False,
+        repeat_action_probability=0.0,
+    )
 
-    # RecordVideo (make sure MoviePy/ImageIO are installed)
+    # RecordVideo first (captures RGB frames)
     if RecordVideo is None:
         raise RuntimeError("RecordVideo wrapper not found. Install gymnasium[other] or `pip install moviepy imageio imageio-ffmpeg`.")
     os.makedirs(video_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    env = RecordVideo(
-        env,
-        video_folder=video_dir,
-        name_prefix=f"{name_prefix}-{stamp}",
-        episode_trigger=lambda e: True,  # record every episode
-    )
+    env = RecordVideo(env, video_folder=video_dir, name_prefix=f"{name_prefix}-{stamp}", episode_trigger=lambda e: True)
 
-    # Paper-ish preprocessing: grayscale + downsample + frame-skip=4
+    # Same preprocessing as training
     from gymnasium.wrappers import AtariPreprocessing
     env = AtariPreprocessing(
         env,
         grayscale_obs=True,
         scale_obs=False,
-        frame_skip=4,                 # skip handled here
+        frame_skip=4,
         terminal_on_life_loss=False,
     )
-
-    # Stack frames for the policy input
     env = SimpleFrameStack(env, frame_stack)
     env.reset(seed=seed)
     return env
+
 
 # ---------------------------- Training Loop ---------------------------- #
 
@@ -639,13 +651,23 @@ def evaluate(args):
     latest_path = os.path.join(args.save_dir, "latest.pt")
     if not os.path.exists(latest_path):
         raise FileNotFoundError(f"No checkpoint found at {latest_path}. Train first to create it.")
+    ckpt = torch.load(latest_path, map_location=str(device))
+
+    saved = ckpt.get("args", {}) or {}
+    feat_dim = int(saved.get("feat_dim", args.feat_dim))
+    use_cnn = bool(saved.get("cnn", args.cnn))
+    frame_stack = int(saved.get("frame_stack", args.frame_stack))
+    beta = float(saved.get("beta", args.beta))
 
     # Build eval env with video
-    env = make_eval_env(args.env, args.seed, args.frame_stack, args.video_dir, name_prefix="eval")
+    # env = make_eval_env(args.env, args.seed, args.frame_stack, args.video_dir, name_prefix="eval")
+    env = make_eval_env(args.env, args.seed, frame_stack, args.video_dir, name_prefix="eval")
+    
+
     obs, info = env.reset()
 
     # Build models matching training shapes
-    if args.cnn:
+    if use_cnn:
         if obs.ndim == 2:
             obs_shape = (1, obs.shape[0], obs.shape[1])
         elif obs.ndim == 3:
@@ -659,21 +681,26 @@ def evaluate(args):
     n_actions = env.action_space.n
 
     # Build encoders and models
-    if args.cnn:
-        encoder = CNNEncoder(in_channels=obs_shape[0], feat_dim=args.feat_dim)
+    if use_cnn:
+        encoder = CNNEncoder(in_channels=obs_shape[0], feat_dim=feat_dim)
         policy_encoder = encoder
     else:
-        encoder = MLPEncoder(in_dim=obs_shape[0], feat_dim=args.feat_dim)
+        encoder = MLPEncoder(in_dim=obs_shape[0], feat_dim=feat_dim)
         policy_encoder = encoder
-    icm = ICM(encoder, feat_dim=args.feat_dim, n_actions=n_actions, beta=args.beta).to(device)
-    ac = ActorCritic(policy_encoder, feat_dim=args.feat_dim, n_actions=n_actions, mlp_policy=not args.cnn, obs_dim=None).to(device)
+    icm = ICM(encoder, feat_dim=feat_dim, n_actions=n_actions, beta=beta).to(device)
+    ac = ActorCritic(policy_encoder, feat_dim=feat_dim, n_actions=n_actions, mlp_policy=(not use_cnn), obs_dim=None).to(device)
+
 
     icm_opt = torch.optim.Adam(list(icm.parameters()), lr=args.icm_lr)
     ppo_opt = torch.optim.Adam([p for n, p in ac.named_parameters() if 'encoder' not in n], lr=args.ppo_lr)
-
-    # Load weights
-    step = load_checkpoint(latest_path, ac, icm, ppo_opt, icm_opt, map_location=str(device))
-    print(f"Loaded checkpoint {latest_path} @ step={step} for evaluation")
+    try:
+        ac.load_state_dict(ckpt["ac_state"])
+        icm.load_state_dict(ckpt["icm_state"])
+    except RuntimeError as e:
+        print(f"[warn] strict load failed: {e}\nTrying partial (strict=False)")
+        ac.load_state_dict(ckpt["ac_state"], strict=False)
+        icm.load_state_dict(ckpt["icm_state"], strict=False)
+    print(f"Loaded checkpoint {latest_path} @ step={int(ckpt.get('step',0))} (feat_dim={feat_dim}, cnn={use_cnn}, frame_stack={frame_stack})")
 
     # Greedy rollout(s)
     episodes = args.eval_episodes
@@ -682,7 +709,8 @@ def evaluate(args):
             obs, info = env.reset()
             done = False
             ep_reward = 0.0
-            while not done:
+            steps = 0
+            while not done and steps < args.eval_max_steps:
                 obs_t = torch.tensor(obs, dtype=torch.float32, device=device)
                 if args.cnn:
                     if obs_t.ndim == 3:
@@ -693,11 +721,22 @@ def evaluate(args):
                 with torch.no_grad():
                     phi = ac.get_phi(obs_t)
                     logits = ac.policy(phi)
-                    action = torch.argmax(logits, dim=-1)
-                obs, reward, terminated, truncated, info = env.step(action.item())
+                    if args.eval_stochastic or True:  # default to stochastic for now
+                        action = torch.distributions.Categorical(logits=logits).sample().item()
+                    else:
+                        action = torch.argmax(logits, dim=-1).item()
+                    # action = torch.argmax(logits, dim=-1)
+                obs, reward, terminated, truncated, info = env.step(action)
                 done = bool(terminated or truncated)
                 ep_reward += float(reward)
-            print(f"[eval] episode {ep+1}/{episodes} reward={ep_reward:.1f}")
+                steps += 1
+                # (Optional) peek at action distribution every ~100 steps
+                if steps % 100 == 0:
+                    ps = torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
+                    topk = ps.argsort()[-3:][::-1]
+                    print(f"[eval] step {steps} top-3 actions: {list(zip(topk, ps[topk]))}")
+                
+            print(f"[eval] episode {ep+1}/{episodes} steps={steps} reward={ep_reward:.1f}")
     finally:
         env.close()
 
@@ -750,6 +789,8 @@ if __name__ == "__main__":
     p.add_argument("--eval-only", action="store_true", help="Run evaluation only (no training)")
     p.add_argument("--eval-episodes", type=int, default=1)
     p.add_argument("--video-dir", type=str, default="runs")
+    p.add_argument("--eval-stochastic", action="store_true", help="Sample actions during eval instead of greedy argmax")
+    p.add_argument("--eval-max-steps", type=int, default=18000, help="Max steps per eval episode (≈5 min with skip=4)")
 
     args = p.parse_args()
     if not (args.cnn ^ args.mlp):
